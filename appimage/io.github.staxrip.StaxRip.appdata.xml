@@ -2,6 +2,7 @@
 <component type="desktop-application">
   <id>io.github.staxrip.StaxRip</id>
   <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
   <name>StaxRip (unofficial AppImage)</name>
   <summary>Video and audio encoding GUI, Windows version running with Wine</summary>
   <description>

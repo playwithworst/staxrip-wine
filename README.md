@@ -156,5 +156,16 @@ appimage/staxrip-appimage.svg    icon (own artwork, not the StaxRip logo)
 appimage/*.appdata.xml           AppStream metadata
 tools/patch-locale-nls.py        Wine locale.nls patch
 tests/smoke-test.sh              end-to-end start test
+LICENSE                          MIT license of this repository
 build.sh                         build script
 ```
+
+## License
+
+The code in this repository (launcher, build script, patch script, test, icon) is
+licensed under the [MIT License](LICENSE).
+
+The components the AppImage downloads on the first start are not part of this
+repository and keep their own licenses (see the table above, `--components` and
+`NOTICE.txt` in the AppImage). StaxRip is a project of its own authors; this repository
+is not affiliated with it.
