@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.staxrip.StaxRip</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <name>StaxRip (unofficial AppImage)</name>
+  <summary>Video and audio encoding GUI, Windows version running with Wine</summary>
+  <description>
+    <p>StaxRip is a video and audio encoding GUI supporting x264, x265, SVT-AV1, AviSynth+, VapourSynth and many more tools.
+    This unofficial AppImage contains no third-party code: on the first start it downloads the unmodified Windows release of StaxRip,
+    a portable Wine and the Microsoft .NET Framework 4.8 from their official sources, verifies them and installs them locally.</p>
+    <p>Not affiliated with the StaxRip project.</p>
+  </description>
+  <launchable type="desktop-id">staxrip.desktop</launchable>
+  <url type="homepage">https://github.com/staxrip/staxrip</url>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

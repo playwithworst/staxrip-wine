@@ -1,0 +1,602 @@
+#!/usr/bin/env bash
+# StaxRip AppImage launcher
+#
+# Runs the unmodified Windows release of StaxRip through Wine. StaxRip is a
+# .NET Framework 4.8 application; the Microsoft .NET Framework 4.8 is installed
+# into the Wine prefix on the first start.
+#
+# The AppImage contains no third-party code. On the first start StaxRip, Wine,
+# 7-Zip, winetricks and the .NET installers are downloaded from their official
+# sources, verified against the SHA-256 hashes in components.lock and installed
+# into the data directory.
+#
+# Writable data (default ~/.local/share/staxrip-appimage, override with STAXRIP_DATA):
+#   prefix/     Wine prefix
+#   settings/   StaxRip settings directory (templates, profiles, plugins, scripts)
+#   runtime/    downloaded components: wine/, opt/StaxRip/, 7zip/
+#   downloads/  temporary downloads (removed after installation)
+#
+# StaxRip is started as S:\StaxRip\StaxRip.exe (S: -> runtime/opt), a stable
+# startup path that StaxRip binds its settings to.
+
+set -u
+
+HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+APPDIR="${APPDIR:-$HERE}"
+DATA="${STAXRIP_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/staxrip-appimage}"
+SETTINGS_DIR="$DATA/settings"
+RUNTIME="$DATA/runtime"
+DEFAULT_DOWNLOADS="$DATA/downloads"
+DOWNLOADS="${STAXRIP_DOWNLOADS:-$DEFAULT_DOWNLOADS}"
+LOCK="$APPDIR/components.lock"
+
+LOGFILE="$DATA/launcher.log"
+mkdir -p "$DATA"
+log() {
+    echo "[staxrip-appimage] $*" >&2
+    echo "$(date '+%F %T') $*" >>"$LOGFILE" 2>/dev/null || true
+}
+if [ -n "${STAXRIP_DEBUG:-}" ]; then
+    exec 19>>"$LOGFILE"
+    BASH_XTRACEFD=19
+    set -x
+fi
+
+[ -f "$LOCK" ] || { log "components.lock missing in $APPDIR"; exit 1; }
+# shellcheck source=/dev/null
+. "$LOCK"
+comp() { local v="${1}_$2"; printf '%s' "${!v:-}"; }
+
+WINE_DIR="$RUNTIME/wine"
+OPT_DIR="$RUNTIME/opt"
+
+export WINEPREFIX="${STAXRIP_WINEPREFIX:-$DATA/prefix}"
+export WINEARCH=win64
+export WINEDEBUG="${WINEDEBUG:--all}"
+export WINE="$WINE_DIR/bin/wine"
+export WINESERVER="$WINE_DIR/bin/wineserver"
+export PATH="$WINE_DIR/bin:$PATH"
+# No Gecko/Mono download prompts, no desktop menu entries for Windows tools.
+BASE_OVERRIDES="mshtml=;winemenubuilder.exe=d"
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-$BASE_OVERRIDES}"
+# VSScript loads python3.dll, whose exports forward to python314.dll. Wine resolves
+# forwarders through the regular search path only, so add the VapourSynth folder.
+export WINEPATH="S:\\StaxRip\\Apps\\FrameServer\\VapourSynth${WINEPATH:+;$WINEPATH}"
+
+STAMP_DOTNET="$WINEPREFIX/.staxrip-dotnet48"
+STAMP_WINE="$WINEPREFIX/.staxrip-wine-version"
+ACCEPTED="$DATA/.licenses-accepted"
+ACCEPT_LICENSES="${STAXRIP_ACCEPT_LICENSES:-}"
+
+usage() {
+    cat <<EOF
+StaxRip $STAXRIP_VERSION for Linux (unofficial AppImage, Windows build running on Wine)
+
+Usage: ${ARGV0:-StaxRip.AppImage} [launcher options] [files / StaxRip switches...]
+
+Launcher options:
+  --accept-licenses    accept the component licenses without asking (first start)
+  --download-only      only download and verify the components, then exit
+                       (with STAXRIP_DOWNLOADS=<dir> to prepare an offline install)
+  --winecfg            open winecfg for the StaxRip prefix
+  --regedit            open the registry editor of the prefix
+  --wine <args...>     run a command with Wine in the StaxRip prefix
+  --kill               terminate all Wine processes of the StaxRip prefix
+  --reset-prefix       delete and recreate the Wine prefix (settings are kept)
+  --uninstall-runtime  delete downloaded components and the prefix (settings are kept)
+  --components         list components, versions, sources and licenses
+  --data-dir           print the data directory
+  -h, --help           this help
+AppImage runtime options: --appimage-help
+
+Everything else is passed to StaxRip. Linux paths are converted to Windows paths:
+  StaxRip.AppImage ~/Videos/movie.mkv
+  StaxRip.AppImage ~/Videos/movie.mkv -StartEncoding -ExitWithoutSaving
+
+Environment variables:
+  STAXRIP_DATA             data directory (default: ~/.local/share/staxrip-appimage)
+  STAXRIP_DOWNLOADS        directory with (or for) the component downloads; files
+                           found there are used instead of downloading (offline install)
+  STAXRIP_KEEP_DOWNLOADS=1 keep the downloads after installation
+  STAXRIP_ACCEPT_LICENSES=1  same as --accept-licenses
+  STAXRIP_WINEPREFIX       use a different Wine prefix
+  STAXRIP_DPI              screen DPI for Wine (96 = 100 %, 144 = 150 %, 192 = 200 %)
+  STAXRIP_DEBUG=1          write a trace of the launcher to launcher.log
+  WINEDEBUG                Wine debug channels (default: -all)
+
+Data directory: $DATA
+EOF
+}
+
+wait_wine() { [ -x "$WINESERVER" ] && "$WINESERVER" -w 2>/dev/null; true; }
+have_gui() { [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; }
+
+# ---------------------------------------------------------------------------
+# dialogs: zenity / kdialog / terminal
+# ---------------------------------------------------------------------------
+# zenity versions differ in their options (an unknown one makes zenity exit):
+# append only the options this zenity lists in its help.
+ZENITY_HELP=""
+zenity_opts() {
+    local -n _arr="$1"; shift
+    [ -n "$ZENITY_HELP" ] || ZENITY_HELP="$(zenity --help-all 2>/dev/null)"
+    local o
+    for o in "$@"; do
+        grep -q -- "${o%%=*}" <<<"$ZENITY_HELP" && _arr+=("$o")
+    done
+}
+
+notify_fallback() {
+    have_gui && command -v notify-send >/dev/null 2>&1 && notify-send -a StaxRip "StaxRip" "$1" >/dev/null 2>&1 || true
+}
+
+# Progress dialog in percent mode. Writes happen in a subshell: if zenity is gone
+# (failed to start, window closed …) only the subshell dies of SIGPIPE.
+PROGRESS_PID=""
+PROGRESS_FIFO=""
+progress_start() {
+    local text="$1"
+    log "$text"
+    have_gui || return 0
+    if command -v zenity >/dev/null 2>&1; then
+        PROGRESS_FIFO="$(mktemp -u "${TMPDIR:-/tmp}/staxrip-progress.XXXXXX")"
+        mkfifo "$PROGRESS_FIFO" || { PROGRESS_FIFO=""; notify_fallback "$text"; return 0; }
+        local args=(--progress --text="$text" --percentage=0)
+        zenity_opts args --no-cancel --auto-close --title=StaxRip --width=480
+        zenity "${args[@]}" <"$PROGRESS_FIFO" >/dev/null 2>"$DATA/zenity.log" &
+        PROGRESS_PID=$!
+        exec 9>"$PROGRESS_FIFO"
+    elif command -v kdialog >/dev/null 2>&1; then
+        kdialog --title StaxRip --passivepopup "$text" 30 >/dev/null 2>&1 &
+    else
+        notify_fallback "$text"
+    fi
+}
+progress_write() {
+    [ -n "$PROGRESS_PID" ] || return 0
+    if kill -0 "$PROGRESS_PID" 2>/dev/null && ( echo "$1" >&9 ) 2>/dev/null; then
+        return 0
+    fi
+    log "progress dialog is gone, continuing without it (see $DATA/zenity.log)"
+    exec 9>&- 2>/dev/null
+    rm -f "$PROGRESS_FIFO"
+    PROGRESS_PID=""
+}
+progress() { # percent text
+    log "$2"
+    progress_write "$1"
+    progress_write "# $2"
+}
+progress_end() {
+    if [ -n "$PROGRESS_PID" ]; then
+        progress_write "100"
+        exec 9>&- 2>/dev/null
+        [ -n "$PROGRESS_PID" ] && wait "$PROGRESS_PID" 2>/dev/null
+        rm -f "$PROGRESS_FIFO"
+        PROGRESS_PID=""
+    fi
+}
+
+fail() {
+    progress_end
+    log "ERROR: $1"
+    if have_gui; then
+        if command -v zenity >/dev/null 2>&1; then
+            local args=(--error --text="$1")
+            zenity_opts args --title=StaxRip --width=480
+            zenity "${args[@]}" 2>>"$DATA/zenity.log"
+        elif command -v kdialog >/dev/null 2>&1; then
+            kdialog --title StaxRip --error "$1" 2>/dev/null
+        else
+            notify_fallback "$1"
+        fi
+    fi
+    exit 1
+}
+
+ask_yes_no() { # text -> 0 = yes
+    if have_gui && command -v zenity >/dev/null 2>&1; then
+        local args=(--question --text="$1")
+        zenity_opts args --title=StaxRip --width=620 "--ok-label=Accept and install" --cancel-label=Cancel --no-markup
+        zenity "${args[@]}" 2>>"$DATA/zenity.log"
+        local rc=$?
+        [ $rc -le 1 ] && return $rc     # 0 yes, 1 no; anything else: zenity broken
+    fi
+    if have_gui && command -v kdialog >/dev/null 2>&1; then
+        kdialog --title StaxRip --yesno "$1" 2>/dev/null
+        return $?
+    fi
+    if [ -t 0 ] && [ -t 2 ]; then
+        printf '\n%s\n\nContinue? [y/N] ' "$1" >&2
+        local answer
+        read -r answer
+        [[ "$answer" =~ ^[yYjJ] ]]
+        return $?
+    fi
+    fail "StaxRip needs your consent to download and install its components, but no dialog
+program (zenity/kdialog) and no terminal is available.
+Start it once from a terminal, or with --accept-licenses."
+}
+
+# ---------------------------------------------------------------------------
+# components
+# ---------------------------------------------------------------------------
+lock_id() { sha256sum "$LOCK" | cut -c1-16; }
+installed_ok() { [ "$(cat "$RUNTIME/.installed-$1" 2>/dev/null)" = "$(comp "$1" sha256)" ]; }
+mark_installed() { comp "$1" sha256 >"$RUNTIME/.installed-$1"; }
+
+# Which downloads are needed right now
+NEEDED=()
+compute_needed() {
+    NEEDED=()
+    installed_ok wine || NEEDED+=(wine)
+    installed_ok staxrip || NEEDED+=(sevenzip staxrip)
+    [ -f "$STAMP_DOTNET" ] || NEEDED+=(winetricks dotnet40 dotnet48)
+    true
+}
+
+human() { awk -v b="$1" 'BEGIN{ if (b>=1073741824) printf "%.1f GB", b/1073741824; else printf "%.0f MB", b/1048576 }'; }
+
+components_text() {
+    local c state
+    for c in $COMPONENTS; do
+        if [[ " ${NEEDED[*]} " == *" $c "* ]]; then state="download $(human "$(comp "$c" size)")"
+        elif installed_ok "$c" || { [[ " winetricks dotnet40 dotnet48 " == *" $c "* ]] && [ -f "$STAMP_DOTNET" ]; }; then state="installed"
+        else state="not installed"; fi
+        printf '• %s %s (%s) — %s\n    %s\n    license: %s\n' "$(comp "$c" title)" "$(comp "$c" version)" \
+            "$state" "$(comp "$c" license)" "$(comp "$c" home)" "$(comp "$c" license_url)"
+    done
+}
+
+consent() {
+    [ "$(cat "$ACCEPTED" 2>/dev/null)" = "$(lock_id)" ] && return 0
+    if [ -n "$ACCEPT_LICENSES" ]; then
+        log "licenses accepted via --accept-licenses / STAXRIP_ACCEPT_LICENSES"
+        lock_id >"$ACCEPTED"; return 0
+    fi
+    local total=0 c
+    for c in "${NEEDED[@]}"; do total=$((total + $(comp "$c" size))); done
+    local text
+    text="StaxRip $STAXRIP_VERSION for Linux — unofficial AppImage, not affiliated with the StaxRip project.
+
+The Windows version of StaxRip runs with Wine. For the first start the following components are downloaded from their official sources and installed into
+$DATA
+
+$(components_text)
+$( [ ${#NEEDED[@]} -gt 0 ] && echo "
+Download: about $(human "$total"), disk space: about $(human "$(need_space)")." )
+The Microsoft .NET Framework 4.8 is installed unattended. By continuing you accept the license terms of all listed components, including the Microsoft .NET Framework license terms."
+    if ask_yes_no "$text"; then
+        lock_id >"$ACCEPTED"
+        log "licenses accepted"
+    else
+        log "licenses declined"
+        exit 1
+    fi
+}
+
+need_space() { # bytes needed in $DATA for the pending installation
+    local s=0 c
+    for c in "${NEEDED[@]}"; do s=$((s + $(comp "$c" size) + $(comp "$c" unpacked))); done
+    [ -f "$STAMP_DOTNET" ] || s=$((s + 1700000000))   # prefix with .NET 4.8
+    echo "$s"
+}
+
+check_space() {
+    local need avail
+    need="$(need_space)"
+    avail="$(df -P -B1 "$DATA" 2>/dev/null | awk 'NR==2{print $4}')"
+    if [ -n "$avail" ] && [ "$avail" -lt "$need" ]; then
+        fail "Not enough disk space in $DATA:
+needed about $(human "$need"), available $(human "$avail").
+Free some space or set STAXRIP_DATA to another location."
+    fi
+}
+
+verify() { # file component
+    [ "$(sha256sum "$1" 2>/dev/null | cut -d' ' -f1)" = "$(comp "$2" sha256)" ]
+}
+
+DL_DONE=0      # bytes of finished downloads (for the overall progress)
+DL_TOTAL=1
+download() { # component
+    local c="$1" file url size part
+    file="$DOWNLOADS/$(comp "$c" file)"
+    url="$(comp "$c" url)"
+    size="$(comp "$c" size)"
+    part="$file.part"
+    mkdir -p "$DOWNLOADS"
+
+    if [ -f "$file" ] && verify "$file" "$c"; then
+        log "$(comp "$c" file): already downloaded"
+        DL_DONE=$((DL_DONE + size)); return 0
+    fi
+    rm -f "$file"
+    command -v curl >/dev/null 2>&1 || fail "curl is required to download the components."
+
+    log "downloading $url"
+    curl -fL --retry 5 --retry-delay 3 --connect-timeout 30 -C - -s -S -o "$part" "$url" 2>>"$LOGFILE" &
+    local pid=$! cur pct last=-1
+    while kill -0 "$pid" 2>/dev/null; do
+        cur="$(stat -c %s "$part" 2>/dev/null || echo 0)"
+        pct=$(( (DL_DONE + cur) * 70 / DL_TOTAL ))
+        if [ "$pct" != "$last" ]; then
+            progress_write "$pct"
+            progress_write "# Downloading $(comp "$c" title): $(human "$cur") of $(human "$size")"
+            last="$pct"
+        fi
+        [ -t 2 ] && printf '\r[staxrip-appimage] %s: %s / %s   ' "$(comp "$c" title)" "$(human "$cur")" "$(human "$size")" >&2
+        sleep 1
+    done
+    wait "$pid"; local rc=$?
+    [ -t 2 ] && printf '\n' >&2
+    if [ $rc -ne 0 ]; then
+        fail "Download of $(comp "$c" title) failed (curl exit code $rc).
+$url
+Check your internet connection and start StaxRip again; the download resumes."
+    fi
+    mv -f "$part" "$file"
+    if ! verify "$file" "$c"; then
+        rm -f "$file"
+        fail "The download of $(comp "$c" title) does not match the expected SHA-256 checksum and was deleted.
+$url"
+    fi
+    DL_DONE=$((DL_DONE + size))
+}
+
+download_needed() {
+    local c
+    DL_DONE=0; DL_TOTAL=1
+    for c in "${NEEDED[@]}"; do DL_TOTAL=$((DL_TOTAL + $(comp "$c" size))); done
+    for c in "${NEEDED[@]}"; do download "$c"; done
+}
+
+remove_download() { # component
+    [ "$DOWNLOADS" = "$DEFAULT_DOWNLOADS" ] && [ -z "${STAXRIP_KEEP_DOWNLOADS:-}" ] && rm -f "$DOWNLOADS/$(comp "$1" file)"
+    true
+}
+
+install_wine() {
+    progress 72 "Unpacking Wine…"
+    rm -rf "$RUNTIME/wine.new"; mkdir -p "$RUNTIME/wine.new"
+    tar -xf "$DOWNLOADS/$(comp wine file)" -C "$RUNTIME/wine.new" --strip-components=1 \
+        || fail "Unpacking Wine failed (needs tar and xz)."
+    rm -rf "$RUNTIME/wine.new/include"
+    # cultures with empty names break StaxRip's language detection
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -I "$APPDIR/tools/patch-locale-nls.py" "$RUNTIME/wine.new/share/wine/nls/locale.nls" >>"$LOGFILE" 2>&1 \
+            || log "warning: patching locale.nls failed"
+    else
+        log "warning: python3 not found, locale.nls not patched (audio tracks without language may be tagged 'apc')"
+    fi
+    rm -rf "$RUNTIME/wine"; mv "$RUNTIME/wine.new" "$RUNTIME/wine"
+    mark_installed wine
+    remove_download wine
+}
+
+install_staxrip() {
+    progress 74 "Unpacking 7-Zip…"
+    rm -rf "$RUNTIME/7zip"; mkdir -p "$RUNTIME/7zip"
+    tar -xf "$DOWNLOADS/$(comp sevenzip file)" -C "$RUNTIME/7zip" || fail "Unpacking 7-Zip failed."
+    mark_installed sevenzip
+    remove_download sevenzip
+
+    progress 75 "Unpacking StaxRip ($(human "$(comp staxrip unpacked)"), this takes a moment)…"
+    rm -rf "$RUNTIME/opt.new"; mkdir -p "$RUNTIME/opt.new"
+    "$RUNTIME/7zip/7zz" x -y -bd -bso0 -o"$RUNTIME/opt.new/x" "$DOWNLOADS/$(comp staxrip file)" >>"$LOGFILE" 2>&1 \
+        || fail "Unpacking StaxRip failed, see $LOGFILE"
+    local src
+    src="$(find "$RUNTIME/opt.new/x" -maxdepth 2 -name StaxRip.exe -printf '%h\n' | head -1)"
+    [ -n "$src" ] || fail "StaxRip.exe not found in the downloaded archive."
+    mv "$src" "$RUNTIME/opt.new/StaxRip"
+    rm -rf "$RUNTIME/opt.new/x" "$RUNTIME/opt"
+    mv "$RUNTIME/opt.new" "$RUNTIME/opt"
+    mark_installed staxrip
+    remove_download staxrip
+}
+
+install_components() {
+    mkdir -p "$RUNTIME"
+    compute_needed
+    [ ${#NEEDED[@]} -gt 0 ] || return 0
+    consent
+    check_space
+    progress_start "Setting up StaxRip for the first start…"
+    download_needed
+    [[ " ${NEEDED[*]} " == *" wine "* ]] && install_wine
+    [[ " ${NEEDED[*]} " == *" staxrip "* ]] && install_staxrip
+    true
+}
+
+# ---------------------------------------------------------------------------
+# prefix setup
+# ---------------------------------------------------------------------------
+apply_registry() {
+    local win_settings reg
+    win_settings="$(winepath -w "$SETTINGS_DIR" 2>/dev/null)"
+    reg="$(mktemp "${TMPDIR:-/tmp}/staxrip-setup.XXXXXX.reg")"
+    # .reg files need doubled backslashes inside strings
+    cat >"$reg" <<EOF
+Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\FileSystem]
+"LongPathsEnabled"=dword:00000001
+
+[HKEY_CURRENT_USER\\Software\\StaxRip\\SettingsLocation]
+"S:\\\\StaxRip"="${win_settings//\\/\\\\}"
+
+[HKEY_CURRENT_USER\\Control Panel\\Desktop]
+"FontSmoothing"="2"
+"FontSmoothingType"=dword:00000002
+"FontSmoothingGamma"=dword:00000578
+"FontSmoothingOrientation"=dword:00000001
+
+[HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]
+"winemenubuilder.exe"=""
+"mshtml"=""
+"mscoree"="native"
+EOF
+    wine regedit /S "$(winepath -w "$reg")" >/dev/null 2>&1
+    wait_wine
+    rm -f "$reg"
+}
+
+install_dotnet() {
+    local src_wt="$DOWNLOADS/$(comp winetricks file)"
+    local src40="$DOWNLOADS/$(comp dotnet40 file)"
+    local src48="$DOWNLOADS/$(comp dotnet48 file)"
+    # winetricks wants a writable cache: link the installers into one.
+    local cache="$DATA/cache/winetricks"
+    mkdir -p "$cache/dotnet40" "$cache/dotnet48"
+    ln -sf "$src40" "$cache/dotnet40/$(comp dotnet40 file)"
+    ln -sf "$src48" "$cache/dotnet48/$(comp dotnet48 file)"
+
+    WINETRICKS_LATEST_VERSION_CHECK=disabled W_CACHE="$cache" XDG_CACHE_HOME="$DATA/cache" \
+        WINEDLLOVERRIDES="$BASE_OVERRIDES" \
+        bash "$src_wt" -q --unattended dotnet48 >"$DATA/dotnet-install.log" 2>&1
+    local rc=$?
+    wait_wine
+
+    local release
+    release="$(wine reg query 'HKLM\Software\Microsoft\NET Framework Setup\NDP\v4\Full' /v Release 2>/dev/null | grep -o '0x[0-9a-fA-F]*')"
+    [ $rc -eq 0 ] && [ -n "$release" ] && [ $((release)) -ge 528040 ] || return 1
+    rm -rf "$DATA/cache"
+    remove_download winetricks; remove_download dotnet40; remove_download dotnet48
+    return 0
+}
+
+setup_prefix() {
+    mkdir -p "$SETTINGS_DIR"
+    local wine_version
+    wine_version="$(wine --version 2>/dev/null)"
+
+    if [ -f "$STAMP_DOTNET" ] && [ "$(cat "$STAMP_WINE" 2>/dev/null)" = "$wine_version" ]; then
+        progress_end
+        return 0
+    fi
+
+    if [ ! -f "$STAMP_DOTNET" ]; then
+        consent
+        [ -n "$PROGRESS_PID" ] || progress_start "Setting up StaxRip for the first start…"
+        progress 80 "Creating Wine prefix…"
+        # mscoree disabled: no wine-mono is needed, real .NET gets installed
+        WINEDLLOVERRIDES="$BASE_OVERRIDES;mscoree=" wineboot -i >/dev/null 2>&1
+        wait_wine
+        progress 85 "Installing Microsoft .NET Framework 4.8 (takes a few minutes)…"
+        install_dotnet || fail "Installing .NET Framework 4.8 failed.
+See $DATA/dotnet-install.log
+Retry with: StaxRip.AppImage --reset-prefix"
+        echo "dotnet48" >"$STAMP_DOTNET"
+    else
+        log "Updating Wine prefix to $wine_version"
+        wineboot -u >/dev/null 2>&1
+        wait_wine
+    fi
+
+    progress 98 "Configuring StaxRip…"
+    apply_registry
+    # StaxRip expects these folders in a settings directory it did not create itself.
+    mkdir -p "$SETTINGS_DIR/Fonts" "$SETTINGS_DIR/Scripts/Auto Load" \
+             "$SETTINGS_DIR/Plugins/AviSynth" "$SETTINGS_DIR/Plugins/VapourSynth" "$SETTINGS_DIR/Plugins/Dual"
+    echo "$wine_version" >"$STAMP_WINE"
+    progress_end
+}
+
+link_drive() {
+    # S: -> .../opt  =>  S:\StaxRip\StaxRip.exe
+    mkdir -p "$WINEPREFIX/dosdevices"
+    ln -sfn "$OPT_DIR" "$WINEPREFIX/dosdevices/s:"
+}
+
+apply_dpi() {
+    [ -n "${STAXRIP_DPI:-}" ] || return 0
+    wine reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d "$STAXRIP_DPI" /f >/dev/null 2>&1
+}
+
+to_win() { winepath -w "$1" 2>/dev/null; }
+
+convert_args() {
+    # Convert Linux paths (also file:// URIs and "-Switch:/path") into Windows paths.
+    ARGS=()
+    local a sw val
+    for a in "$@"; do
+        if [[ "$a" == file://* ]]; then
+            val="${a#file://}"
+            val="$(printf '%b' "${val//%/\\x}")"   # url-decode
+            ARGS+=("$(to_win "$val")")
+        elif [[ "$a" != -* ]] && [ -e "$a" ]; then
+            ARGS+=("$(to_win "$(readlink -f "$a")")")
+        elif [[ "$a" == -*:/* ]]; then
+            sw="${a%%:/*}"
+            val="/${a#*:/}"
+            if [ -e "$val" ] || [ -d "$(dirname "$val")" ]; then
+                ARGS+=("$sw:$(to_win "$val")")
+            else
+                ARGS+=("$a")
+            fi
+        else
+            ARGS+=("$a")
+        fi
+    done
+}
+
+ensure_ready() {
+    install_components
+    [ -x "$WINE" ] || fail "Wine not found in $WINE_DIR"
+    setup_prefix
+    link_drive
+}
+
+# ---------------------------------------------------------------------------
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --accept-licenses) ACCEPT_LICENSES=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --data-dir) echo "$DATA"; exit 0 ;;
+        --components) compute_needed; components_text; exit 0 ;;
+        --kill) [ -x "$WINESERVER" ] && "$WINESERVER" -k 2>/dev/null; exit 0 ;;
+        --download-only)
+            NEEDED=($COMPONENTS)
+            consent
+            DL_DONE=0; DL_TOTAL=1
+            for c in "${NEEDED[@]}"; do DL_TOTAL=$((DL_TOTAL + $(comp "$c" size))); done
+            for c in "${NEEDED[@]}"; do download "$c"; done
+            log "all components downloaded and verified in $DOWNLOADS"
+            exit 0 ;;
+        --uninstall-runtime)
+            [ -x "$WINESERVER" ] && "$WINESERVER" -k 2>/dev/null
+            rm -rf "$WINEPREFIX" "$RUNTIME" "$DEFAULT_DOWNLOADS" "$DATA/cache"
+            log "removed prefix and downloaded components (settings kept in $SETTINGS_DIR)"
+            exit 0 ;;
+        --reset-prefix)
+            [ -x "$WINESERVER" ] && "$WINESERVER" -k 2>/dev/null
+            rm -rf "$WINEPREFIX"
+            ensure_ready; wait_wine
+            log "prefix recreated: $WINEPREFIX"
+            exit 0 ;;
+        *) break ;;
+    esac
+done
+
+log "start: StaxRip $STAXRIP_VERSION kernel $(uname -r), session ${XDG_SESSION_TYPE:-?}, DISPLAY=${DISPLAY:-} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}"
+ensure_ready
+apply_dpi
+
+case "${1:-}" in
+    --winecfg) wine winecfg; wait_wine; exit 0 ;;
+    --regedit) wine regedit; wait_wine; exit 0 ;;
+    --wine) shift; wine "$@"; rc=$?; wait_wine; exit $rc ;;
+esac
+
+convert_args "$@"
+
+# The AppImage mount point must not be the working directory of Wine.
+cd "$HOME" 2>/dev/null || cd /
+
+wine 'S:\StaxRip\StaxRip.exe' "${ARGS[@]}"
+rc=$?
+
+# Keep the AppImage mounted until every Wine process (encoders, muxers…) has ended.
+wait_wine
+exit $rc

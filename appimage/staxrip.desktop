@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=StaxRip
+GenericName=Video Encoder
+Comment=Video and audio encoding GUI (unofficial AppImage of the Windows version, runs with Wine)
+Exec=AppRun %F
+Icon=staxrip-appimage
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=video/x-matroska;video/mp4;video/x-msvideo;video/mpeg;video/quicktime;video/webm;video/mp2t;video/x-m2ts;video/x-ms-wmv;video/x-flv;video/ogg;
+Keywords=encoder;x264;x265;av1;avisynth;vapoursynth;ffmpeg;
+StartupWMClass=staxrip.exe

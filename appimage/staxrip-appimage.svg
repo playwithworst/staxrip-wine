@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- Icon of the unofficial StaxRip AppImage (own artwork, not the StaxRip logo) -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b3440"/>
+      <stop offset="1" stop-color="#151a20"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="url(#bg)"/>
+  <!-- film strip -->
+  <rect x="44" y="52" width="168" height="112" rx="10" fill="#e8edf2"/>
+  <g fill="#2b3440">
+    <rect x="54" y="60" width="12" height="10" rx="2"/><rect x="78" y="60" width="12" height="10" rx="2"/>
+    <rect x="102" y="60" width="12" height="10" rx="2"/><rect x="126" y="60" width="12" height="10" rx="2"/>
+    <rect x="150" y="60" width="12" height="10" rx="2"/><rect x="174" y="60" width="12" height="10" rx="2"/>
+    <rect x="198" y="60" width="6" height="10" rx="2"/>
+    <rect x="54" y="146" width="12" height="10" rx="2"/><rect x="78" y="146" width="12" height="10" rx="2"/>
+    <rect x="102" y="146" width="12" height="10" rx="2"/><rect x="126" y="146" width="12" height="10" rx="2"/>
+    <rect x="150" y="146" width="12" height="10" rx="2"/><rect x="174" y="146" width="12" height="10" rx="2"/>
+    <rect x="198" y="146" width="6" height="10" rx="2"/>
+  </g>
+  <rect x="54" y="78" width="148" height="60" rx="4" fill="#3d7bd9"/>
+  <path d="M112 90 L148 108 L112 126 Z" fill="#ffffff"/>
+  <!-- encode arrow -->
+  <path d="M128 172 L128 206" stroke="#36c08a" stroke-width="16" stroke-linecap="round"/>
+  <path d="M104 196 L128 222 L152 196" fill="none" stroke="#36c08a" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
